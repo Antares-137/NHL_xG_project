@@ -1,0 +1,12 @@
+# Версии, на которых итоговый ноутбук прогнан целиком (Python 3.13, CPU)
+numpy==2.5.3
+pandas==3.0.5
+scikit-learn==1.9.1
+scipy==1.18.1
+catboost==1.2.10
+optuna==5.1.0
+shap==0.54.1
+lime==0.2.0.1
+matplotlib==3.11.2
+joblib==1.6.0
+jupyter
