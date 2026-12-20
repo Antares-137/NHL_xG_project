@@ -1,0 +1,621 @@
+% !TEX program = xelatex
+% Сборка: latexmk -xelatex nhl_xg_defense.tex  (в Overleaf: Menu -> Compiler -> XeLaTeX)
+% Числа взяты из прогона notebooks/NHL_xG_final.ipynb и notebooks/NHL_xG_data_shift.ipynb
+\documentclass[aspectratio=169,10pt]{beamer}
+\usetheme[progressbar=frametitle,numbering=fraction]{metropolis}
+\usepackage{fontspec}
+\setsansfont{Fira Sans}[BoldFont={Fira Sans SemiBold},ItalicFont={Fira Sans Italic}]
+\setmonofont{DejaVu Sans Mono}[Scale=0.85]
+\usepackage{polyglossia}
+\setdefaultlanguage{russian}
+\setotherlanguage{english}
+\usepackage{booktabs,tabularx}
+\usepackage{appendixnumberbeamer}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+
+\definecolor{ink}{HTML}{23373B}
+\setbeamercolor{frametitle}{bg=ink}
+\setbeamercolor{progress bar}{fg=ink!45,bg=ink!12}
+\setbeamercolor{alerted text}{fg=ink!70}
+\setbeamercolor{title separator}{fg=ink!45}
+\setlength{\tabcolsep}{5pt}
+
+\title{Expected Goals для NHL}
+\subtitle{Вероятность гола по характеристикам броска}
+\author{Михаил Дмитровский, Иван Поддубный, Дмитрий Монахов}
+\institute{Машинное обучение, онлайн-магистратура ЦУ}
+\date{18 декабря 2026}
+
+\begin{document}
+
+\maketitle
+
+% =====================================================================
+\section{Задача и данные}
+% =====================================================================
+
+\begin{frame}{Задача}
+\begin{itemize}
+  \item Оцениваем вероятность того, что бросок станет голом, по информации на момент броска. Эта вероятность и есть expected goals (xG).
+  \item Бинарная классификация: один объект соответствует одному броску, целевая переменная \texttt{goal}.
+  \item xG суммируют по игрокам, командам и матчам, чтобы оценивать качество созданных моментов отдельно от реализации и игры вратаря.
+  \item Ориентир качества: xG сайта MoneyPuck (столбец \texttt{xGoal}).
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Данные}
+\begin{columns}[T,onlytextwidth]
+\column{0.49\textwidth}
+MoneyPuck Shot Data, сезоны 2022/23, 2023/24 и 2024/25
+\begin{itemize}\small
+  \item 364\,368 бросков, 4\,198 матчей, 137 столбцов
+  \item события SHOT, MISS и GOAL, без заблокированных бросков
+  \item доля голов 7,1\,\%, по сезонам 7,2, 7,0 и 7,0\,\%
+  \item дубликатов нет, 13 столбцов пустые
+\end{itemize}
+Очистка
+\begin{itemize}\small
+  \item без 2\,584 бросков в пустые ворота (57\,\% голов) и строк без расстояния или типа броска остаётся 358\,803 броска
+\end{itemize}
+\column{0.47\textwidth}
+Исключённые признаки (утечки)
+\begin{itemize}\small
+  \item \texttt{shotWasOnGoal}: среди бросков мимо ворот голов нет
+  \item события после броска: \texttt{shotGeneratedRebound}, \texttt{shotGoalieFroze}, \texttt{shotPlayStopped}, \texttt{timeUntilNextEvent} и др.
+  \item прогнозы MoneyPuck (\texttt{xGoal}, \texttt{xRebound} и др.)
+  \item идентификаторы игроков и вратарей
+\end{itemize}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Разведочный анализ}
+\begin{columns}[T,onlytextwidth]
+\column{0.64\textwidth}
+\includegraphics[width=\linewidth]{img/eda_dist_angle.png}
+\column{0.34\textwidth}
+\includegraphics[width=\linewidth]{img/goal_map.png}
+\end{columns}
+\vspace{1mm}
+\begin{columns}[T,onlytextwidth]
+\column{0.49\textwidth}
+\begin{itemize}\small
+  \item до 5 футов забивают 25\,\% бросков, дальше 50 футов меньше 2\,\%
+  \item зависимость от угла немонотонная, максимум 8,9\,\% при 5–10°
+\end{itemize}
+\column{0.49\textwidth}
+\begin{itemize}\small
+  \item добивания: 12,4\,\% голов против 6,2\,\%; большинство: 9,4\,\% против 6,0\,\%
+  \item \texttt{shotRush} = 1 только у 401 броска, быструю атаку определяем сами
+\end{itemize}
+\end{columns}
+\end{frame}
+
+% =====================================================================
+\section{Метрика и валидация}
+% =====================================================================
+
+\begin{frame}{Схема валидации и метрики}
+\begin{center}
+\begin{tikzpicture}[box/.style={draw=ink!60,minimum height=10mm,minimum width=36mm,align=center,font=\small},
+  arr/.style={-{Stealth[length=2.2mm]},ink!60}]
+\node[box] (tr) {train, 2022/23\\120\,383 броска};
+\node[box,right=8mm of tr] (va) {valid, 2023/24\\120\,604 броска};
+\node[box,right=8mm of va] (te) {test, 2024/25\\117\,816 бросков};
+\draw[arr] (tr) -- (va); \draw[arr] (va) -- (te);
+\node[below=1mm of tr,font=\scriptsize,text=ink!70] {GroupKFold(5) по матчам};
+\node[below=1mm of va,font=\scriptsize,text=ink!70] {выбор признаков и модели};
+\node[below=1mm of te,font=\scriptsize,text=ink!70] {итоговая оценка};
+\end{tikzpicture}
+\end{center}
+\begin{columns}[T,onlytextwidth]
+\column{0.49\textwidth}
+Разбиение по времени
+\begin{itemize}\small
+  \item модель применяется к следующему сезону
+  \item броски одного матча зависимы, поэтому фолды внутри train формируются по матчам
+  \item все преобразования обучаются только на train
+\end{itemize}
+\column{0.49\textwidth}
+Метрики
+\begin{itemize}\small
+  \item ROC-AUC (основная): качество ранжирования
+  \item LogLoss и Brier: качество вероятностей
+  \item PR-AUC и сумма xG в сравнении с числом голов
+  \item accuracy не используем: константа даёт 93\,\%
+\end{itemize}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Baseline (valid 2023/24)}
+\centering\small
+\begin{tabular}{lccccc}
+\toprule
+Модель & ROC-AUC & PR-AUC & LogLoss & Brier & CV ROC-AUC \\
+\midrule
+Константа & 0,500 & 0,066 & 0,2429 & 0,0615 & – \\
+LogReg: расстояние и угол & 0,728 & 0,134 & 0,2227 & 0,0592 & 0,715 ± 0,004 \\
+LogReg: 15 базовых признаков & \textbf{0,751} & \textbf{0,152} & \textbf{0,2184} & \textbf{0,0586} & 0,741 ± 0,004 \\
+\midrule
+MoneyPuck xGoal & 0,781 & 0,247 & 0,2090 & 0,0562 & – \\
+\bottomrule
+\end{tabular}
+\bigskip
+
+\begin{itemize}\small
+  \item Расстояние и угол дают ROC-AUC 0,728; тип броска, добивание, численность и предыдущее событие добавляют 0,023.
+  \item Разброс по фолдам небольшой. До MoneyPuck остаётся 0,03 ROC-AUC.
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\section{Эксперименты}
+% =====================================================================
+
+\begin{frame}{Аномалии}
+\begin{columns}[T,onlytextwidth]
+\column{0.55\textwidth}
+\footnotesize\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrcc@{}}
+\toprule
+Обработка train & Строк & ROC-AUC & LogLoss \\
+\midrule
+Без обработки & 120\,383 & \textbf{0,7523} & \textbf{0,2181} \\
+Isolation Forest (1\,\%) & 119\,179 & 0,7514 & 0,2183 \\
+Clip, 1-й и 99-й перцентили & 120\,383 & 0,7512 & 0,2184 \\
+IQR $\times 1{,}5$ & 104\,650 & 0,7398 & 0,2228 \\
+\bottomrule
+\end{tabular}
+\medskip
+
+LogReg на 15 признаках, valid во всех вариантах одинаковый. IQR отметил 15\,733 броска (13\,\%), Isolation Forest 1\,204, оба метода 1\,169.
+\column{0.41\textwidth}
+\small
+\begin{itemize}\small
+  \item скорость до 194 фут/с возникает из-за того, что время записано целыми секундами
+  \item паузы до 201 с почти все после вбрасываний
+  \item броски из-за ворот (1,5\,\%) забиваются реже: 3,7\,\% против 6,7\,\%
+\end{itemize}
+Выбросы оказались реальными редкими эпизодами, поэтому данные не обрезаем. Броски из-за ворот выделили в отдельный признак.
+\end{columns}
+\end{frame}
+
+\begin{frame}{Новые признаки}
+\begin{columns}[T,onlytextwidth]
+\column{0.38\textwidth}
+\footnotesize
+A. геометрия: $x$, $|y|$, из-за ворот, у ворот\\
+B. логарифмы, квадраты, расстояние $\times$ угол\\
+C. добивания: угол, время, смена стороны\\
+D. темп: быстрая атака по зонам\\
+E. численность и счёт по периодам\\
+F. время на льду, время после вбрасывания\\
+G. пропуск хвата как отдельная категория
+\medskip
+
+Сравниваем базу с одной добавленной группой и полный набор без одной группы; итоговый набор выбираем по тому же правилу, что и модель.
+\medskip
+
+LogReg: группы A, B, C, E, F, 47 признаков.\\
+CatBoost: группы A–F, 53 признака (П1).
+\column{0.60\textwidth}
+\includegraphics[width=\linewidth]{img/feature_groups.png}
+\small Больше всего дают признаки добиваний (C).
+\end{columns}
+\end{frame}
+
+\begin{frame}{Подбор гиперпараметров}
+\begin{columns}[T,onlytextwidth]
+\column{0.42\textwidth}
+\small
+LogReg, GridSearchCV
+\begin{itemize}\small
+  \item 30 комбинаций $C$, регуляризации, solver и весов классов
+  \item PredefinedSplit: обучение на train, оценка на valid
+  \item выбрано $C = 10$, L2, без весов
+\end{itemize}
+CatBoost, Optuna (TPE)
+\begin{itemize}\small
+  \item 60 попыток: глубина, число деревьев, learning rate, l2, borders, bootstrap, веса
+  \item выбрано 1\,000 деревьев глубины 5, learning rate 0,035, без весов (П2)
+\end{itemize}
+\column{0.56\textwidth}
+\includegraphics[width=\linewidth]{img/optuna.png}
+{\centering\footnotesize Слева ROC-AUC по попыткам, справа LogLoss в зависимости от глубины и learning rate\par}
+\medskip
+\footnotesize Правило выбора: LogLoss не хуже базового; среди вариантов, у которых ROC-AUC ниже лучшей не больше чем на 0,0005, берём вариант с наименьшим LogLoss.
+\end{columns}
+\end{frame}
+
+\begin{frame}{Веса классов}
+\centering
+\begin{tabular}{llcccr}
+\toprule
+Модель & Веса & ROC-AUC & LogLoss & Brier & Сумма xG \\
+\midrule
+LogReg & нет & 0,7607 & 0,216 & 0,058 & 7\,689 \\
+LogReg & balanced & 0,7604 & 0,562 & 0,193 & 47\,795 \\
+CatBoost & нет & 0,7656 & 0,214 & 0,058 & 7\,669 \\
+CatBoost & SqrtBalanced & 0,7671 & 0,273 & 0,075 & 21\,246 \\
+CatBoost & Balanced & 0,7667 & 0,527 & 0,180 & 45\,149 \\
+\bottomrule
+\end{tabular}
+
+\smallskip
+{\small Голов на valid: 7\,944}
+\bigskip
+
+\begin{itemize}\small
+  \item Веса почти не меняют ROC-AUC, но завышают все вероятности, и сумма xG перестаёт соответствовать числу голов.
+  \item Лучшая по ROC-AUC попытка Optuna (0,7693, SqrtBalanced) даёт 21\,401 ожидаемый гол. Поэтому окончательный выбор делаем с учётом LogLoss.
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\section{Итоговая модель}
+% =====================================================================
+
+\begin{frame}{Сравнение моделей (valid 2023/24)}
+\begin{columns}[T,onlytextwidth]
+\column{0.62\textwidth}
+\footnotesize\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Модель & Призн. & ROC-AUC & LogLoss & Сумма xG \\
+\midrule
+LogReg, база & 15 & 0,7523 & 0,2181 & 7\,643 \\
+LogReg, отбор и подбор & 47 & 0,7610 & 0,2154 & 7\,691 \\
+CatBoost, база & 15 & 0,7610 & 0,2152 & 7\,613 \\
+CatBoost, отбор & 53 & 0,7663 & 0,2138 & 7\,610 \\
+CatBoost, отбор и подбор & 53 & \textbf{0,7686} & \textbf{0,2133} & 7\,638 \\
+\midrule
+MoneyPuck xGoal & – & 0,7812 & 0,2090 & 8\,094 \\
+\bottomrule
+\end{tabular}
+
+\smallskip
+\footnotesize Голов на valid 7\,944. PR-AUC итоговой модели 0,187, у baseline 0,154.
+\begin{itemize}\footnotesize
+  \item Прирост к baseline 0,016 ROC-AUC, примерно поровну за счёт признаков и бустинга.
+  \item CV по матчам внутри train: CatBoost 0,754 ± 0,004, LogReg 0,748 ± 0,004 (П3).
+\end{itemize}
+\column{0.35\textwidth}
+\includegraphics[width=\linewidth]{img/calibration.png}
+\centering\footnotesize Калибровка, 15 квантильных групп
+\end{columns}
+\end{frame}
+
+\begin{frame}{Тест (сезон 2024/25)}
+\centering\small
+\begin{tabular}{lccccr}
+\toprule
+Модель & ROC-AUC & PR-AUC & LogLoss & Brier & Сумма xG \\
+\midrule
+\multicolumn{6}{l}{\footnotesize обучение на 2022/23} \\
+LogReg, база (15) & 0,7426 & 0,150 & 0,2199 & 0,0588 & 7\,554 \\
+LogReg, отбор и подбор (47) & 0,7518 & 0,168 & 0,2174 & 0,0582 & 7\,590 \\
+CatBoost, итоговая (53) & 0,7576 & 0,177 & 0,2157 & 0,0579 & 7\,444 \\
+\midrule
+\multicolumn{6}{l}{\footnotesize те же параметры, обучение на 2022/23 и 2023/24} \\
+CatBoost & \textbf{0,7725} & 0,212 & \textbf{0,2109} & \textbf{0,0567} & 7\,576 \\
+\midrule
+MoneyPuck xGoal & 0,7671 & 0,231 & 0,2130 & 0,0569 & 7\,906 \\
+\bottomrule
+\end{tabular}
+
+\smallskip
+{\small 117\,816 бросков, 7\,751 гол}
+\medskip
+
+\begin{itemize}\small
+  \item CatBoost лучше LogReg на 0,0058 ROC-AUC, 95\,\% бутстрэп-интервал по матчам [0,0043; 0,0073].
+  \item На тесте метрики ниже, чем на valid, у всех моделей, включая MoneyPuck (0,781 и 0,767).
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Сдвиг данных между сезонами}
+\begin{columns}[T,onlytextwidth]
+\column{0.55\textwidth}
+\includegraphics[width=\linewidth]{img/data_shift.png}
+\medskip
+
+\footnotesize
+\begin{tabular}{@{}lccc@{}}
+\toprule
+& 2022/23 & 2023/24 & 2024/25 \\
+\midrule
+пропуск хвата & 18 & 2\,437 & 3\,688 \\
+доля добиваний & 6,6\,\% & 7,2\,\% & 7,2\,\% \\
+доля бросков SNAP & 15,5\,\% & 14,3\,\% & 21,3\,\% \\
+\bottomrule
+\end{tabular}
+\column{0.43\textwidth}
+\small
+Одинаковые признаки и параметры CatBoost, разные обучающие выборки, оценка на тесте 2024/25:
+\begin{itemize}\small
+  \item 2022/23: 0,758
+  \item 2023/24: 0,779
+  \item половина 2022/23 и половина 2023/24 (объём одного сезона): 0,770
+  \item 2022/23 и 2023/24: 0,773
+\end{itemize}
+Важнее свежесть данных, а не их объём. Разметка меняется от сезона к сезону, поэтому модель нужно переобучать на последнем сезоне (П5).
+\end{columns}
+\end{frame}
+
+\begin{frame}{Интерпретация: SHAP}
+\begin{columns}[T,onlytextwidth]
+\column{0.32\textwidth}
+\vspace{-2mm}\includegraphics[width=\linewidth,height=0.86\textheight,keepaspectratio]{img/shap_cb.png}
+\column{0.30\textwidth}
+\vspace{-2mm}\includegraphics[width=\linewidth,height=0.86\textheight,keepaspectratio]{img/shap_lr.png}
+\column{0.35\textwidth}
+\footnotesize
+CatBoost, 2\,000 бросков из valid
+\begin{itemize}\footnotesize
+  \item расстояние и его преобразования
+  \item тип броска, $|y|$, угол
+  \item предыдущее событие, отдых, число защитников
+\end{itemize}
+\medskip
+LogReg
+\begin{itemize}\footnotesize
+  \item у \texttt{xCordAdjusted} обратный знак из-за коллинеарности с расстоянием
+  \item дамми хвата L и R дают 0,30 и 0,26, в сумме по признаку 0,034 (П6)
+\end{itemize}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Интерпретация: LIME}
+\centering\includegraphics[width=0.9\linewidth]{img/lime_disagree.png}
+\vspace{-2mm}
+\begin{columns}[T,onlytextwidth]
+\column{0.33\textwidth}
+\footnotesize На рисунке гол-отскок у ворот: LogReg 0,92, CatBoost 0,15. Линейная модель экстраполирует по редкой категории \texttt{STOP}.
+\column{0.32\textwidth}
+\footnotesize Гол с наименьшим xG: отскок (DEFL) с 97 футов, xG 0,002. Вероятно, ошибка в координатах.
+\column{0.32\textwidth}
+\footnotesize Незабитый бросок с наибольшим xG: добивание в 5 на 3 под углом 87°, CatBoost 0,78, LogReg 0,17.
+\end{columns}
+\end{frame}
+
+\begin{frame}{Ошибки по группам (тест 2024/25)}
+\centering\small
+\begin{tabular}{lrrrcc}
+\toprule
+Группа & Бросков & Голов & xG CB минус голы & ROC-AUC LR & ROC-AUC CB \\
+\midrule
+0–15 футов & 25\,336 & 3\,203 & $+74$ & 0,653 & 0,664 \\
+60+ футов & 13\,579 & 142 & $+19$ & 0,618 & 0,669 \\
+\midrule
+Добивания & 8\,467 & 958 & $+235$ & 0,748 & 0,757 \\
+Остальные броски & 109\,349 & 6\,793 & $-542$ & 0,750 & 0,756 \\
+\midrule
+Большинство & 18\,394 & 1\,795 & $+7$ & 0,670 & 0,677 \\
+Равные составы & 96\,845 & 5\,767 & $-297$ & 0,763 & 0,768 \\
+Овертайм & 1\,683 & 209 & $-34$ & 0,714 & 0,721 \\
+\bottomrule
+\end{tabular}
+\bigskip
+
+\begin{itemize}\small
+  \item Вблизи ворот ROC-AUC около 0,66: в данных нет позиции вратаря, заслонов и передач перед броском.
+  \item Добивания переоценены на 25\,\%, остальные броски недооценены; на valid картина та же. Типы броска и периоды в П4.
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Ограничения}
+\begin{itemize}
+  \item Сезоны различаются: модель, обученная на 2022/23, теряет на тесте 0,011 ROC-AUC по сравнению с valid.
+  \item В данных нет трекинга игроков и шайбы, поэтому качество вблизи ворот низкое.
+  \item Признаки и гиперпараметры выбирались на одном сезоне, поэтому оценка на valid завышена; ориентируемся на тест.
+  \item \texttt{xGoal} MoneyPuck на прошлых сезонах, вероятно, получен моделью, которая обучалась и на этих бросках, поэтому сравнение с ним не вполне равное.
+  \item Optuna на GPU при повторных запусках выбирала разные параметры; итоговый прогон выполнен на CPU и воспроизводится.
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\section{Итоги}
+% =====================================================================
+
+\begin{frame}{Вклад участников и выводы}
+\begin{columns}[T,onlytextwidth]
+\column{0.45\textwidth}
+\small
+Дмитрий Монахов: данные и очистка, разведочный анализ, выбор метрики и схемы валидации, baseline, презентация.
+\medskip
+
+Михаил Дмитровский: анализ аномалий (IQR, Isolation Forest), итоговая версия ноутбука, интерпретация (SHAP, LIME), анализ ошибок по группам.
+\medskip
+
+Иван Поддубный: новые признаки и их отбор, LogReg и CatBoost, подбор гиперпараметров, веса классов, выбор итоговой модели.
+\column{0.52\textwidth}
+\small
+Выводы
+\begin{itemize}\small
+  \item CatBoost на 53 признаках: ROC-AUC 0,769 на valid (baseline 0,752) и 0,758 на тесте; после обучения на двух сезонах 0,773, выше MoneyPuck.
+  \item Основные факторы: расстояние, тип броска, угол, добивание, численное преимущество.
+  \item Модель выбираем с учётом LogLoss, а не только ROC-AUC.
+\end{itemize}
+Дальнейшая работа: регулярное переобучение на последнем сезоне, калибровка по группам, учёт вратаря.
+\end{columns}
+\end{frame}
+
+\begin{frame}[standout]
+Спасибо за внимание
+\end{frame}
+
+% =====================================================================
+\appendix
+\metroset{progressbar=none,numbering=none,sectionpage=none}
+\begin{frame}[standout]
+Приложение
+\end{frame}
+
+\begin{frame}{П1. Признаки итоговой модели CatBoost (53)}
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+База (15) & shotDistance, absAngle, timeSinceLastEvent, speedFromLastEvent, distanceFromLastEvent, shotRebound, shotRush, skaterDiff, scoreDiff, offWing, isHomeTeam, shotType, lastEventCategory, periodC, shooterLeftRight \\
+A. геометрия & xCordAdjusted, yPositionAbs, behindNet, closeShot ($\le$15 футов), centralShot ($\le$30°) \\
+B. нелинейность & logDistance, distanceSquared, angleSquared, distanceAngle, logTime, logSpeed \\
+C. добивания & reboundDistance, reboundAngle, closeRebound, fastRebound, dangerZone, angleChange, angleSpeed, crossMiddle \\
+D. темп & quickEvent, longMovement, fastTransition, zeroEventTime, highSpeed, rushByZone (событие за синей линией, затем бросок в зоне не позже чем через 4 с) \\
+E. численность и счёт & shooterSkaters, defSkaters, powerPlay, shortHanded, gameSituation, isOvertime, isLosing, scorePeriod \\
+F. время на льду & defendingTeamAverageTimeOnIce, defendingTeamMaxTimeOnIce, timeSinceFaceoff, averageRestDifference, defenceTimeSpread \\
+\midrule
+G. не вошла & handKnown: пропуск хвата как отдельная категория \\
+\bottomrule
+\end{tabularx}
+\medskip
+
+LogReg (47 признаков): база и группы A, B, C, E, F.
+\end{frame}
+
+\begin{frame}{П2. Гиперпараметры}
+\begin{columns}[T,onlytextwidth]
+\column{0.57\textwidth}
+\scriptsize
+CatBoost, Optuna TPE, 60 попыток, выбрана попытка 45\\[3pt]
+\begin{tabular}{@{}lll@{}}
+\toprule
+Параметр & Диапазон поиска & Значение \\
+\midrule
+iterations & 200–1000, шаг 100 & 1000 \\
+depth & 4–9 & 5 \\
+learning\_rate & 0,02–0,2 (log) & 0,0348 \\
+l2\_leaf\_reg & 0,5–30 (log) & 0,56 \\
+border\_count & 32, 64, 128, 254 & 128 \\
+one\_hot\_max\_size & 2, 5, 10, 20 & 5 \\
+leaf\_estimation\_iter. & 1, 5, 10 & 5 \\
+bootstrap\_type & Bayesian, Bernoulli & Bayesian \\
+auto\_class\_weights & None, Balanced, Sqrt & None \\
+\bottomrule
+\end{tabular}\\[3pt]
+\scriptsize bagging\_temperature 0,70. Первые 3 попытки: стандартные параметры с тремя вариантами весов; последние 20 попыток только без весов. Loss Logloss, seed 42, CPU.
+\column{0.39\textwidth}
+\scriptsize
+LogReg, GridSearchCV, 30 комбинаций\\[3pt]
+\begin{tabular}{@{}lll@{}}
+\toprule
+Параметр & Диапазон поиска & Значение \\
+\midrule
+$C$ & $10^{-3}$–$10^{2}$ & 10 \\
+penalty & L2; L1 при $C \le 0{,}1$ & L2 \\
+solver & lbfgs, liblinear & liblinear \\
+class\_weight & None, balanced & None \\
+\bottomrule
+\end{tabular}\\[6pt]
+Предобработка\\[2pt]
+\scriptsize числовые признаки: медиана и StandardScaler\\
+категориальные: OneHotEncoder(min\_frequency=100)\\
+валидация: PredefinedSplit (train, затем valid)
+\end{columns}
+\end{frame}
+
+\begin{frame}{П3. Кросс-валидация и калибровка на тесте}
+\begin{columns}[T,onlytextwidth]
+\column{0.44\textwidth}
+\footnotesize
+GroupKFold(5) по матчам внутри train 2022/23\\[3pt]
+\setlength{\tabcolsep}{3.5pt}\begin{tabular}{@{}ccccc@{}}
+\toprule
+& \multicolumn{2}{c}{ROC-AUC} & \multicolumn{2}{c}{LogLoss} \\
+Фолд & LogReg & CatBoost & LogReg & CatBoost \\
+\midrule
+1 & 0,7530 & 0,7584 & 0,2244 & 0,2225 \\
+2 & 0,7458 & 0,7532 & 0,2235 & 0,2215 \\
+3 & 0,7434 & 0,7521 & 0,2253 & 0,2223 \\
+4 & 0,7443 & 0,7494 & 0,2193 & 0,2181 \\
+5 & 0,7511 & 0,7569 & 0,2234 & 0,2221 \\
+\midrule
+Среднее & 0,7475 & 0,7540 & 0,2232 & 0,2213 \\
+\bottomrule
+\end{tabular}
+\column{0.52\textwidth}
+\includegraphics[width=\linewidth]{img/test_calibration.png}
+\centering\scriptsize Тест 2024/25, 15 квантильных групп. Сумма xG CatBoost 7\,444 при 7\,751 голе.
+\end{columns}
+\end{frame}
+
+\begin{frame}{П4. Качество по типам броска и периодам (тест 2024/25)}
+\centering\footnotesize
+\begin{tabular}{lrrcccr}
+\toprule
+Группа & Бросков & Голов & ROC-AUC LR & ROC-AUC CB & LogLoss CB & xG CB минус голы \\
+\midrule
+WRIST & 56\,863 & 3\,304 & 0,770 & 0,775 & 0,1945 & $-232$ \\
+SNAP & 25\,140 & 2\,074 & 0,760 & 0,768 & 0,2492 & $-94$ \\
+SLAP & 13\,930 & 649 & 0,716 & 0,724 & 0,1740 & $-53$ \\
+TIP & 10\,567 & 816 & 0,635 & 0,642 & 0,2628 & $+99$ \\
+BACK & 8\,442 & 664 & 0,748 & 0,745 & 0,2457 & $-41$ \\
+DEFL & 2\,011 & 201 & 0,630 & 0,626 & 0,3198 & $-5$ \\
+WRAP & 863 & 43 & 0,625 & 0,641 & 0,1950 & $+19$ \\
+\midrule
+1 период & 38\,339 & 2\,388 & 0,764 & 0,768 & 0,2056 & $-122$ \\
+2 период & 40\,684 & 2\,725 & 0,742 & 0,749 & 0,2201 & $-26$ \\
+3 период & 37\,110 & 2\,429 & 0,750 & 0,755 & 0,2154 & $-124$ \\
+Овертайм & 1\,683 & 209 & 0,714 & 0,721 & 0,3434 & $-34$ \\
+\bottomrule
+\end{tabular}
+\end{frame}
+
+\begin{frame}{П5. Сдвиг данных: полные результаты}
+\centering\footnotesize
+Тест 2024/25; признаки и гиперпараметры одинаковые, меняется обучающая выборка\\[3pt]
+\begin{tabular}{lrccrcc}
+\toprule
+& & \multicolumn{3}{c}{CatBoost} & \multicolumn{2}{c}{LogReg} \\
+Обучение & Бросков & ROC-AUC & LogLoss & Сумма xG & ROC-AUC & LogLoss \\
+\midrule
+2022/23 (итоговая модель) & 120\,383 & 0,7576 & 0,2157 & 7\,444 & 0,7518 & 0,2174 \\
+2023/24 & 120\,604 & 0,7786 & 0,2090 & 7\,832 & 0,7684 & 0,2126 \\
+половина 2022/23 и половина 2023/24 & 120\,668 & 0,7700 & 0,2117 & 7\,506 & 0,7626 & 0,2140 \\
+2022/23 и 2023/24 & 240\,987 & 0,7725 & 0,2109 & 7\,576 & 0,7625 & 0,2140 \\
+\bottomrule
+\end{tabular}
+\bigskip
+
+\begin{tabular}{lccccccc}
+\toprule
+Сезон & Голов & Пропуск хвата & Добивания & WRIST & SNAP & 5 на 5 & MoneyPuck \\
+\midrule
+2022/23 & 6,80\,\% & 18 & 6,6\,\% & 53,2\,\% & 15,5\,\% & 78,5\,\% & 0,782 \\
+2023/24 & 6,59\,\% & 2\,437 & 7,2\,\% & 54,8\,\% & 14,3\,\% & 78,5\,\% & 0,781 \\
+2024/25 & 6,58\,\% & 3\,688 & 7,2\,\% & 48,3\,\% & 21,3\,\% & 80,2\,\% & 0,767 \\
+\bottomrule
+\end{tabular}\\[3pt]
+\scriptsize В столбце MoneyPuck указан ROC-AUC их \texttt{xGoal} на соответствующем сезоне.
+\end{frame}
+
+\begin{frame}{П6. SHAP логистической регрессии по исходным признакам}
+\begin{columns}[T,onlytextwidth]
+\column{0.48\textwidth}
+\footnotesize
+\begin{tabular}{@{}rlr@{}}
+\toprule
+& Признак & Средний $|$SHAP$|$ \\
+\midrule
+1 & расстояние (4 столбца) & 1,049 \\
+2 & angleSquared & 0,252 \\
+3 & powerPlay & 0,238 \\
+4 & shotType & 0,227 \\
+5 & logTime & 0,126 \\
+6 & closeShot & 0,124 \\
+7 & skaterDiff & 0,111 \\
+8 & speedFromLastEvent & 0,082 \\
+9 & lastEventCategory & 0,079 \\
+10 & logSpeed & 0,061 \\
+\midrule
+27 & shooterLeftRight (хват) & 0,034 \\
+\bottomrule
+\end{tabular}
+\column{0.48\textwidth}
+\small
+Значения SHAP по дамми одной категории суммируются; четыре столбца расстояния (shotDistance, logDistance, distanceSquared, xCordAdjusted) объединены в один признак.
+\medskip
+
+У дамми хвата L и R по отдельности 0,30 и 0,26, в сумме 0,034 (27-е место из 44).
+\end{columns}
+\end{frame}
+
+\end{document}
